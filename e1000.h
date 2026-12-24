@@ -90,7 +90,7 @@ struct tx_descriptor {
 
 // (there have to be a multiple of 8 of each)
 #define RX_COUNT 16
-#define TX_COUNT 8
+#define TX_COUNT 32
 #define BUFFER_SIZE 2048
 
 // The memory that it shares with the card

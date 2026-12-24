@@ -25,8 +25,16 @@ static void barrier(void){
 	__atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 
+// Which packets has it finished with ?
+static void sent(struct nic *n){
+	while(n->tx_complete != n->tx_queue && (n->shared->tx[n->tx_complete % TX_COUNT].status & TX_DONE)){
+		n->tx_complete++;
+	}
+}
+
 static bool queue_packet(struct nic *n, const void *packet, size_t length){
 	const unsigned i = n->tx_queue % TX_COUNT;
+	sent(n); // (its interrupt could be on the way)
 	if(n->tx_queue - n->tx_complete >= TX_COUNT - 1){ // (if they were all used, it'd look like none are)
 		printf("E1000: too many packets at once\n");
 		return false;
@@ -51,12 +59,6 @@ bool e1000_send_packet(struct nic *n, const void *packet, size_t length){
 	bool queued = queue_packet(n, packet, length);
 	pthread_mutex_unlock(&n->lock);
 	return queued;
-}
-
-static void sent(struct nic *n){
-	while(n->tx_complete != n->tx_queue && (n->shared->tx[n->tx_complete % TX_COUNT].status & TX_DONE)){
-		n->tx_complete++;
-	}
 }
 
 static void received(struct nic *n){
