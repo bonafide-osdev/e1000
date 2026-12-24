@@ -10,6 +10,7 @@
 #include "extra/diag.h"
 #include "devmgr/devmgr.h"
 #include "net/net.h"
+#include "net/driver.h"
 
 #include "e1000.h"
 
@@ -106,7 +107,7 @@ void e1000_new_packet(struct nic *nn, net_data *nd){
 	nd->header.type = NET_PACKET_RECV;
 	nd->header.data_length = sizeof(net_data) - sizeof(net_packet) + nd->length;
 	nd->id = nn->net_id;
-	if(!ipc_reply(net_cap, nd, sizeof(net_data) + nd->length, NULL, 0)){
+	if(!net_give_packet(net_cap, nd)){
 		printf("E1000: couldn't give net a packet\n");
 	}
 }

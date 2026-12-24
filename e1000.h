@@ -89,7 +89,7 @@ struct tx_descriptor {
 #define TX_DONE 1 // (status)
 
 // (there have to be a multiple of 8 of each)
-#define RX_COUNT 16
+#define RX_COUNT 64 // (one connection can send more than 20 at once, and what there's no room for is lost)
 #define TX_COUNT 32
 #define BUFFER_SIZE 2048
 
