@@ -1,7 +1,7 @@
 //              ---- e1000.h ----
 // this source code (making up part of the e1000 driver)
-// is copyright 2008 ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 #ifndef e1000_h
 #define e1000_h
@@ -33,7 +33,7 @@ extern const size_t e1000_model_count;
 #define CTRL    0x0000
 #define STATUS  0x0008
 #define EXTCNF  0x0F00 // (only the chipsets' have this)
-#define IOSFPC  0x0F28 // (this and TARC are only for the first I219s. They're from Linux's driver)
+#define IOSFPC  0x0F28 // (this and TARC are only for the first I219s. They're in FreeBSD's driver)
 #define ICR     0x00C0 // (reading this clears it)
 #define IMS     0x00D0 // (1s turn interrupts on)
 #define IMC     0x00D8 // (and off)
@@ -58,7 +58,7 @@ extern const size_t e1000_model_count;
 #define MTA     0x5200 // (which multicasts to receive: 128 of them)
 #define RAL     0x5400 // (the MAC address)
 #define RAH     0x5404
-#define FEXTNVM11 0x5BBC // (only the I219s have it. It's from Linux's driver)
+#define FEXTNVM11 0x5BBC // (only the I219s have it. It's in FreeBSD's driver)
 #define REGISTERS 0x6000 // (how much of its memory we use)
 
 #define CTRL_LRST       0x00000008
