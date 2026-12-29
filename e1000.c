@@ -8,6 +8,7 @@
 #include "string.h"
 #include "extra/diag.h"
 #include "extra/dma.h"
+#include "devmgr/devmgr.h"
 
 #include "e1000.h"
 
@@ -227,6 +228,7 @@ bool e1000_init(struct nic *n){
 		printf("E1000: FAILURE resetting the card\n");
 		return false;
 	}
+	devmgr_dev_was_reset(n->id);
 	if(!get_mac(n)){
 		printf("E1000: FAILURE, it doesn't have a MAC\n");
 		return false;
