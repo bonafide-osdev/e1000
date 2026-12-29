@@ -29,7 +29,7 @@ static struct nic **nics;
 static size_t nic_count = 0;
 static cap_id net_cap = { 0 }; // the engine that has us
 
-static struct nic *add_nic(u32 id){
+static struct nic *add_nic(u32 id, u16 model){
 	struct nic **t = realloc(nics, sizeof(struct nic *) * (nic_count + 1));
 	if(t == NULL){
 		return NULL;
@@ -38,6 +38,7 @@ static struct nic *add_nic(u32 id){
 	struct nic *nn = calloc(1, sizeof(struct nic));
 	if(nn != NULL){
 		nn->id = id;
+		nn->model = model;
 		nics[nic_count++] = nn;
 	}
 	return nn;
@@ -53,8 +54,8 @@ static struct nic *find_nic(u32 id){
 }
 
 // Ask devmgr something about a device
-static void get_info(const struct nic *nn, devmgr_info_type what){
-	if(!devmgr_dev_get_info(nn->id, what, 0)){
+static void get_info(const struct nic *nn, devmgr_info_type what, u32 extra){
+	if(!devmgr_dev_get_info(nn->id, what, extra)){
 		printf("E1000: FAILURE asking devmgr about it\n");
 	}
 }
@@ -72,13 +73,13 @@ static void interrupts(void *param){
 
 // devmgr has found us a device
 static void device_found(const devmgr_driver_find_device *ddfd){
-	struct nic *nn = add_nic(ddfd->Did);
+	struct nic *nn = add_nic(ddfd->Did, ddfd->dev);
 	if(nn == NULL){
 		printf("E1000: no memory\n");
 		return;
 	}
-	printf("E1000: found a nic (%u)\n", nn->id);
-	get_info(nn, devmgr_mem); // (and its irq after that)
+	printf("E1000: found a nic (%u), which is a %x\n", nn->id, nn->model);
+	get_info(nn, devmgr_mem, 0); // (and its irq after that)
 }
 
 // Tell net about one that works
@@ -138,7 +139,7 @@ static void got_info(const devmgr_device_get_info *ddgi){
 	}
 	if(ddgi->dit == devmgr_mem && nn->base == 0 && ddgi->info.start != 0){
 		nn->base = ddgi->info.start;
-		get_info(nn, devmgr_irq);
+		get_info(nn, devmgr_irq, DEVMGR_IRQ_MESSAGE);
 	}else if(ddgi->dit == devmgr_irq && nn->base != 0 && nn->irq == 0 && ddgi->info.start != 0){
 		nn->irq = ddgi->info.start;
 		if(!e1000_init(nn)){
@@ -160,11 +161,14 @@ static void got_info(const devmgr_device_get_info *ddgi){
 int main(void){
 	static union packet p;
 	size_t s;
-	// The 82540EM (qemu's usual one), 82545EM and 82544GC
-	if(!devmgr_driv_init("E1000", "Ethernet", "Networking")
-			|| !devmgr_driv_find_devices(E1000_VENDOR, 0x100E)
-			|| !devmgr_driv_find_devices(E1000_VENDOR, 0x100F)
-			|| !devmgr_driv_find_devices(E1000_VENDOR, 0x100C)){
+	static const u16 models[] = {
+		E1000_82540EM, E1000_82545EM, E1000_82544GC, E1000_82574L, E1000_82579LM, E1000_82579V,
+	};
+	bool ok = devmgr_driv_init("E1000", "Ethernet", "Networking");
+	for(size_t i = 0; ok && i < sizeof(models) / sizeof(models[0]); i++){
+		ok = devmgr_driv_find_devices(E1000_VENDOR, models[i]);
+	}
+	if(!ok){
 		printf("E1000: FAILURE telling devmgr about us\n");
 		return 1;
 	}
