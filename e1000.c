@@ -1,7 +1,7 @@
 //              ---- e1000.c ----
 // this source code (making up part of the e1000 driver)
-// is copyright 2008 ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 #include <stddef.h>
 #include "sys/os.h"
@@ -145,7 +145,7 @@ void e1000_interrupt(struct nic *n){
 }
 
 // The chipset's firmware could be using the part that's connected to the wire, so say that we are, as the reset
-// changes that too. (It's best to carry on if this doesn't work, as Linux's driver does)
+// changes that too. (It's best to carry on if this doesn't work, as other systems' drivers do)
 static void take_shared(const struct nic *n){
 	for(int i = 0; i < 100 && (reg_read(n, EXTCNF) & EXTCNF_SWFLAG); i++){
 		thread_sleep(10);
@@ -165,7 +165,7 @@ static void give_shared(const struct nic *n){
 
 // If an I219 is reset while it still has descriptors, it stops until all of PCI is reset. A driver that crashed
 // leaves some, and pci says if they matter. So it's given one more packet to send, which gets it past the others,
-// and then what it has for receiving is dropped. (Linux's driver does the same)
+// and then what it has for receiving is dropped. (FreeBSD's driver does the same)
 static void flush_descriptors(struct nic *n){
 	const u32 size = reg_read(n, TDLEN);
 	const u32 next = reg_read(n, TDT);
