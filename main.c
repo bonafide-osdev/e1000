@@ -38,7 +38,11 @@ static struct nic *add_nic(u32 id, u16 model){
 	struct nic *nn = calloc(1, sizeof(struct nic));
 	if(nn != NULL){
 		nn->id = id;
-		nn->model = model;
+		for(size_t i = 0; i < e1000_model_count; i++){
+			if(e1000_models[i].id == model){
+				nn->kind = e1000_models[i].kind;
+			}
+		}
 		nics[nic_count++] = nn;
 	}
 	return nn;
@@ -78,7 +82,7 @@ static void device_found(const devmgr_driver_find_device *ddfd){
 		printf("E1000: no memory\n");
 		return;
 	}
-	printf("E1000: found a nic (%u), which is a %x\n", nn->id, nn->model);
+	printf("E1000: found a nic (%u), which is a %x\n", nn->id, (unsigned)ddfd->dev);
 	get_info(nn, devmgr_mem, 0); // (and its irq after that)
 }
 
@@ -139,6 +143,13 @@ static void got_info(const devmgr_device_get_info *ddgi){
 	}
 	if(ddgi->dit == devmgr_mem && nn->base == 0 && ddgi->info.start != 0){
 		nn->base = ddgi->info.start;
+		if(nn->kind == kind_i219_first || nn->kind == kind_i219){
+			get_info(nn, devmgr_cust, PCI_RINGS); // (and then its irq)
+		}else{
+			get_info(nn, devmgr_irq, DEVMGR_IRQ_MESSAGE);
+		}
+	}else if(ddgi->dit == devmgr_cust && ddgi->info.extra == PCI_RINGS && nn->irq == 0){
+		nn->flush = (ddgi->info.start & PCI_RINGS_FLUSH) != 0;
 		get_info(nn, devmgr_irq, DEVMGR_IRQ_MESSAGE);
 	}else if(ddgi->dit == devmgr_irq && nn->base != 0 && nn->irq == 0 && ddgi->info.start != 0){
 		nn->irq = ddgi->info.start;
@@ -161,12 +172,9 @@ static void got_info(const devmgr_device_get_info *ddgi){
 int main(void){
 	static union packet p;
 	size_t s;
-	static const u16 models[] = {
-		E1000_82540EM, E1000_82545EM, E1000_82544GC, E1000_82574L, E1000_82579LM, E1000_82579V,
-	};
 	bool ok = devmgr_driv_init("E1000", "Ethernet", "Networking");
-	for(size_t i = 0; ok && i < sizeof(models) / sizeof(models[0]); i++){
-		ok = devmgr_driv_find_devices(E1000_VENDOR, models[i]);
+	for(size_t i = 0; ok && i < e1000_model_count; i++){
+		ok = devmgr_driv_find_devices(E1000_VENDOR, e1000_models[i].id);
 	}
 	if(!ok){
 		printf("E1000: FAILURE telling devmgr about us\n");
