@@ -12,9 +12,19 @@
 
 #define E1000_VENDOR 0x8086
 
-// Its registers. (These are all in Intel's manual for the 8254x)
+// The cards that we know. (The ones that end with LM or V are part of Intel's chipsets: they share the network
+// socket with the chipset's own firmware)
+#define E1000_82540EM 0x100E // (qemu's usual one)
+#define E1000_82545EM 0x100F
+#define E1000_82544GC 0x100C
+#define E1000_82574L 0x10D3 // (qemu's e1000e)
+#define E1000_82579LM 0x1502
+#define E1000_82579V 0x1503
+
+// Its registers. (These are all in Intel's manual for the 8254x, but for those that say something else)
 #define CTRL    0x0000
 #define STATUS  0x0008
+#define EXTCNF  0x0F00 // (only the chipsets' have this)
 #define ICR     0x00C0 // (reading this clears it)
 #define IMS     0x00D0 // (1s turn interrupts on)
 #define IMC     0x00D8 // (and off)
@@ -26,11 +36,13 @@
 #define RDLEN   0x2808
 #define RDH     0x2810
 #define RDT     0x2818
+#define RXDCTL  0x2828
 #define TDBAL   0x3800
 #define TDBAH   0x3804
 #define TDLEN   0x3808
 #define TDH     0x3810
 #define TDT     0x3818
+#define TXDCTL  0x3828
 #define MTA     0x5200 // (which multicasts to receive: 128 of them)
 #define RAL     0x5400 // (the MAC address)
 #define RAH     0x5404
@@ -40,9 +52,19 @@
 #define CTRL_ASDE       0x00000020 // (find out the link's speed)
 #define CTRL_SLU        0x00000040 // (turn the link on)
 #define CTRL_ILOS       0x00000080
+#define CTRL_FRCSPD     0x00000800 // (don't find out its speed)
+#define CTRL_FRCDPX     0x00001000
 #define CTRL_RST        0x04000000
 #define CTRL_VME        0x40000000
 #define CTRL_PHY_RST    0x80000000
+
+#define STATUS_FD       0x00000001 // (both ways at once)
+#define STATUS_LU       0x00000002 // (there's a link)
+#define STATUS_SPEED(s) ((s) >> 6 & 3) // 10, 100, and both of the others are 1000
+
+#define EXTCNF_SWFLAG   0x00000020 // (we have what's shared with the firmware)
+
+#define DCTL_ENABLE     0x02000000 // (RXDCTL and TXDCTL: use the descriptors. The older ones always do)
 
 #define RAH_VALID       0x80000000
 
@@ -103,6 +125,7 @@ struct shared {
 
 struct nic {
 	u32 id; // what devmgr calls this device
+	u16 model; // E1000_82540EM, ...
 	bool ready; // is it working yet ?
 	u32 net_id; // what net calls it (0: net doesn't know about it yet)
 	pthread_mutex_t lock; // (its interrupts have a thread, and packets to send don't come from that)

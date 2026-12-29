@@ -61,6 +61,15 @@ bool e1000_send_packet(struct nic *n, const void *packet, size_t length){
 	return queued;
 }
 
+// Is it one of the PCI Express ones ? They're nearly the same
+static bool is_newer(const struct nic *n){
+	return n->model == E1000_82574L || n->model == E1000_82579LM || n->model == E1000_82579V;
+}
+
+static bool is_in_chipset(const struct nic *n){
+	return n->model == E1000_82579LM || n->model == E1000_82579V;
+}
+
 static void received(struct nic *n){
 	while(n->shared->rx[n->rx_next].status & RX_DONE){
 		volatile struct rx_descriptor *d = &n->shared->rx[n->rx_next];
@@ -80,6 +89,17 @@ static void received(struct nic *n){
 	}
 }
 
+static void print_link(const struct nic *n){
+	static const unsigned speeds[] = { 10, 100, 1000, 1000 };
+	const u32 status = reg_read(n, STATUS);
+	if(status & STATUS_LU){
+		printf("E1000: nic %u has a link: %u Mb/s%s\n", (unsigned)n->id, speeds[STATUS_SPEED(status)],
+			(status & STATUS_FD) ? "" : ", one way at a time");
+	}else{
+		printf("E1000: nic %u hasn't got a link\n", (unsigned)n->id);
+	}
+}
+
 void e1000_interrupt(struct nic *n){
 	u32 why;
 	pthread_mutex_lock(&n->lock);
@@ -93,15 +113,39 @@ void e1000_interrupt(struct nic *n){
 		if(why & INT_LSC){
 			// (it might not have been, when it was started)
 			reg_write(n, CTRL, reg_read(n, CTRL) | CTRL_SLU);
+			print_link(n);
 		}
 	}
 	pthread_mutex_unlock(&n->lock);
+}
+
+// The chipset's firmware could be using the part that's connected to the wire, so say that we are, as the reset
+// changes that too. (It's best to carry on if this doesn't work, as Linux's driver does)
+static void take_shared(const struct nic *n){
+	for(int i = 0; i < 100 && (reg_read(n, EXTCNF) & EXTCNF_SWFLAG); i++){
+		thread_sleep(10);
+	}
+	reg_write(n, EXTCNF, reg_read(n, EXTCNF) | EXTCNF_SWFLAG);
+	for(int i = 0; i < 100 && !(reg_read(n, EXTCNF) & EXTCNF_SWFLAG); i++){
+		thread_sleep(10);
+	}
+	if(!(reg_read(n, EXTCNF) & EXTCNF_SWFLAG)){
+		printf("E1000: the firmware won't share the nic\n");
+	}
+}
+
+static void give_shared(const struct nic *n){
+	reg_write(n, EXTCNF, reg_read(n, EXTCNF) & ~EXTCNF_SWFLAG);
 }
 
 static bool reset(const struct nic *n){
 	reg_write(n, IMC, 0xFFFFFFFF);
 	reg_write(n, RCTL, 0);
 	reg_write(n, TCTL, 0);
+	thread_sleep(10); // (it could be in the middle of a packet)
+	if(is_in_chipset(n)){
+		take_shared(n);
+	}
 	reg_write(n, CTRL, reg_read(n, CTRL) | CTRL_RST);
 	int tries = 100;
 	do{
@@ -110,6 +154,9 @@ static bool reset(const struct nic *n){
 			return false;
 		}
 	}while(reg_read(n, CTRL) & CTRL_RST);
+	if(is_in_chipset(n)){
+		give_shared(n); // (the reset might have done this)
+	}
 	reg_write(n, IMC, 0xFFFFFFFF);
 	reg_read(n, ICR);
 	return true;
@@ -131,13 +178,17 @@ static void start_receiving(struct nic *n){
 		n->shared->rx[i].address = n->physical + offsetof(struct shared, rx_data) + i * BUFFER_SIZE;
 	}
 	barrier();
-	for(int i = 0; i < 128; i++){
+	const int multicasts = is_in_chipset(n) ? 32 : 128;
+	for(int i = 0; i < multicasts; i++){
 		reg_write(n, MTA + i * 4, 0);
 	}
 	reg_write(n, RDBAL, n->physical + offsetof(struct shared, rx));
 	reg_write(n, RDBAH, 0);
 	reg_write(n, RDLEN, sizeof(n->shared->rx));
 	reg_write(n, RDH, 0);
+	if(is_newer(n)){
+		reg_write(n, RXDCTL, reg_read(n, RXDCTL) | DCTL_ENABLE);
+	}
 	reg_write(n, RDT, RX_COUNT - 1); // (it can use those before this one)
 	reg_write(n, RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 }
@@ -152,8 +203,13 @@ static void start_sending(struct nic *n){
 	reg_write(n, TDLEN, sizeof(n->shared->tx));
 	reg_write(n, TDH, 0);
 	reg_write(n, TDT, 0);
+	if(is_newer(n)){
+		reg_write(n, TXDCTL, reg_read(n, TXDCTL) | DCTL_ENABLE);
+	}
 	reg_write(n, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
-	reg_write(n, TIPG, TIPG_COPPER);
+	if(!is_newer(n)){
+		reg_write(n, TIPG, TIPG_COPPER); // (the others start with what's right for them)
+	}
 }
 
 bool e1000_init(struct nic *n){
@@ -180,7 +236,7 @@ bool e1000_init(struct nic *n){
 		printf("E1000: FAILURE getting memory for the card\n");
 		return false;
 	}
-	reg_write(n, CTRL, (reg_read(n, CTRL) & ~(CTRL_LRST | CTRL_ILOS | CTRL_VME | CTRL_PHY_RST)) | CTRL_ASDE | CTRL_SLU);
+	reg_write(n, CTRL, (reg_read(n, CTRL) & ~(CTRL_LRST | CTRL_ILOS | CTRL_FRCSPD | CTRL_FRCDPX | CTRL_VME | CTRL_PHY_RST)) | CTRL_ASDE | CTRL_SLU);
 	start_receiving(n);
 	start_sending(n);
 	reg_write(n, IMS, INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0);
