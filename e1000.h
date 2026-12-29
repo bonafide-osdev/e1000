@@ -12,19 +12,28 @@
 
 #define E1000_VENDOR 0x8086
 
-// The cards that we know. (The ones that end with LM or V are part of Intel's chipsets: they share the network
-// socket with the chipset's own firmware)
-#define E1000_82540EM 0x100E // (qemu's usual one)
-#define E1000_82545EM 0x100F
-#define E1000_82544GC 0x100C
-#define E1000_82574L 0x10D3 // (qemu's e1000e)
-#define E1000_82579LM 0x1502
-#define E1000_82579V 0x1503
+// The sorts of card that we know. Each is nearly the same as the one before. (e1000.c has their ids)
+enum kind {
+	kind_pci, // the 8254x
+	kind_express, // the 82574L
+	kind_chipset, // the 82579, which is part of Intel's 6 and 7 series chipsets
+	kind_i219_first, // the I219 in the 100 and 200 series, which has a few more faults
+	kind_i219, // and in those since
+	kind_i226, // the I225 and I226: 2.5 Gb/s, and a card again
+};
+
+struct model {
+	u16 id;
+	u8 kind;
+};
+extern const struct model e1000_models[];
+extern const size_t e1000_model_count;
 
 // Its registers. (These are all in Intel's manual for the 8254x, but for those that say something else)
 #define CTRL    0x0000
 #define STATUS  0x0008
 #define EXTCNF  0x0F00 // (only the chipsets' have this)
+#define IOSFPC  0x0F28 // (this and TARC are only for the first I219s. They're from Linux's driver)
 #define ICR     0x00C0 // (reading this clears it)
 #define IMS     0x00D0 // (1s turn interrupts on)
 #define IMC     0x00D8 // (and off)
@@ -37,16 +46,20 @@
 #define RDH     0x2810
 #define RDT     0x2818
 #define RXDCTL  0x2828
+#define RXPBS   0x2404 // (how much of its own memory is for receiving, and sending. Only for the I226)
+#define TXPBS   0x3404
 #define TDBAL   0x3800
 #define TDBAH   0x3804
 #define TDLEN   0x3808
 #define TDH     0x3810
 #define TDT     0x3818
 #define TXDCTL  0x3828
+#define TARC    0x3840
 #define MTA     0x5200 // (which multicasts to receive: 128 of them)
 #define RAL     0x5400 // (the MAC address)
 #define RAH     0x5404
-#define REGISTERS 0x5800 // (how much of its memory we use)
+#define FEXTNVM11 0x5BBC // (only the I219s have it. It's from Linux's driver)
+#define REGISTERS 0x6000 // (how much of its memory we use)
 
 #define CTRL_LRST       0x00000008
 #define CTRL_ASDE       0x00000020 // (find out the link's speed)
@@ -61,10 +74,26 @@
 #define STATUS_FD       0x00000001 // (both ways at once)
 #define STATUS_LU       0x00000002 // (there's a link)
 #define STATUS_SPEED(s) ((s) >> 6 & 3) // 10, 100, and both of the others are 1000
+#define STATUS_2500     0x00400000 // (the I226, when that says 1000: it's 2500)
 
 #define EXTCNF_SWFLAG   0x00000020 // (we have what's shared with the firmware)
 
 #define DCTL_ENABLE     0x02000000 // (RXDCTL and TXDCTL: use the descriptors. The older ones always do)
+
+#define IOSFPC_NO_DAMAGE 0x00010000 // (without this, what's sent can be damaged)
+#define TARC_REQUESTS   0x30000000 // (how many reads of memory it can have waiting)
+#define TARC_2_REQUESTS 0x20000000 // (it can stop if there are 3)
+#define FEXTNVM11_NO_MULR 0x00002000 // (this has to be set before a reset)
+
+// The I219's PCI configuration: does it have descriptors that have to be got rid of before it's reset ?
+#define PCI_RINGS       0xE4
+#define PCI_RINGS_FLUSH 0x0100
+
+#define RXPBS_NORMAL    0x000000A2 // (what these are when it's switched on: a reset doesn't change them back)
+#define TXPBS_NORMAL    0x04000014
+
+#define RXDCTL_THRESHOLDS 0x00003FFF
+#define RXDCTL_FLUSH    0x0100011F // (get 31 at once, and count descriptors)
 
 #define RAH_VALID       0x80000000
 
@@ -125,7 +154,8 @@ struct shared {
 
 struct nic {
 	u32 id; // what devmgr calls this device
-	u16 model; // E1000_82540EM, ...
+	u8 kind; // (one of enum kind)
+	bool flush; // does it have to get rid of its descriptors, before it's reset ?
 	bool ready; // is it working yet ?
 	u32 net_id; // what net calls it (0: net doesn't know about it yet)
 	pthread_mutex_t lock; // (its interrupts have a thread, and packets to send don't come from that)

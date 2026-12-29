@@ -12,6 +12,28 @@
 
 #include "e1000.h"
 
+const struct model e1000_models[] = {
+	{ 0x100E, kind_pci }, // 82540EM (qemu's usual one)
+	{ 0x100F, kind_pci }, // 82545EM
+	{ 0x100C, kind_pci }, // 82544GC
+	{ 0x10D3, kind_express }, // 82574L (qemu's e1000e)
+	{ 0x1502, kind_chipset }, { 0x1503, kind_chipset }, // 82579LM and V
+	// I219-LM and V
+	{ 0x156F, kind_i219_first }, { 0x1570, kind_i219_first }, { 0x15B7, kind_i219_first }, { 0x15B8, kind_i219_first },
+	{ 0x15B9, kind_i219_first }, { 0x15D6, kind_i219_first }, { 0x15D7, kind_i219_first }, { 0x15D8, kind_i219_first },
+	{ 0x15E3, kind_i219_first },
+	{ 0x15BB, kind_i219 }, { 0x15BC, kind_i219 }, { 0x15BD, kind_i219 }, { 0x15BE, kind_i219 },
+	{ 0x15DF, kind_i219 }, { 0x15E0, kind_i219 }, { 0x15E1, kind_i219 }, { 0x15E2, kind_i219 },
+	{ 0x0D4C, kind_i219 }, { 0x0D4D, kind_i219 }, { 0x0D4E, kind_i219 }, { 0x0D4F, kind_i219 },
+	{ 0x0D53, kind_i219 }, { 0x0D55, kind_i219 }, { 0x15F4, kind_i219 }, { 0x15F5, kind_i219 },
+	{ 0x15F9, kind_i219 }, { 0x15FA, kind_i219 }, { 0x15FB, kind_i219 }, { 0x15FC, kind_i219 },
+	{ 0x1A1C, kind_i219 }, { 0x1A1D, kind_i219 }, { 0x1A1E, kind_i219 }, { 0x1A1F, kind_i219 },
+	{ 0x0DC5, kind_i219 }, { 0x0DC6, kind_i219 }, { 0x0DC7, kind_i219 }, { 0x0DC8, kind_i219 },
+	{ 0x15F2, kind_i226 }, { 0x15F3, kind_i226 }, // I225-LM and V
+	{ 0x125B, kind_i226 }, { 0x125C, kind_i226 }, // I226-LM and V
+};
+const size_t e1000_model_count = sizeof(e1000_models) / sizeof(e1000_models[0]);
+
 static u32 reg_read(const struct nic *n, u32 reg){
 	return n->registers[reg / 4];
 }
@@ -64,11 +86,12 @@ bool e1000_send_packet(struct nic *n, const void *packet, size_t length){
 
 // Is it one of the PCI Express ones ? They're nearly the same
 static bool is_newer(const struct nic *n){
-	return n->model == E1000_82574L || n->model == E1000_82579LM || n->model == E1000_82579V;
+	return n->kind != kind_pci;
 }
 
+// These share the network socket with the chipset's own firmware
 static bool is_in_chipset(const struct nic *n){
-	return n->model == E1000_82579LM || n->model == E1000_82579V;
+	return n->kind == kind_chipset || n->kind == kind_i219_first || n->kind == kind_i219;
 }
 
 static void received(struct nic *n){
@@ -94,7 +117,8 @@ static void print_link(const struct nic *n){
 	static const unsigned speeds[] = { 10, 100, 1000, 1000 };
 	const u32 status = reg_read(n, STATUS);
 	if(status & STATUS_LU){
-		printf("E1000: nic %u has a link: %u Mb/s%s\n", (unsigned)n->id, speeds[STATUS_SPEED(status)],
+		const bool faster = n->kind == kind_i226 && STATUS_SPEED(status) >= 2 && (status & STATUS_2500);
+		printf("E1000: nic %u has a link: %u Mb/s%s\n", (unsigned)n->id, faster ? 2500 : speeds[STATUS_SPEED(status)],
 			(status & STATUS_FD) ? "" : ", one way at a time");
 	}else{
 		printf("E1000: nic %u hasn't got a link\n", (unsigned)n->id);
@@ -139,11 +163,53 @@ static void give_shared(const struct nic *n){
 	reg_write(n, EXTCNF, reg_read(n, EXTCNF) & ~EXTCNF_SWFLAG);
 }
 
-static bool reset(const struct nic *n){
+// If an I219 is reset while it still has descriptors, it stops until all of PCI is reset. A driver that crashed
+// leaves some, and pci says if they matter. So it's given one more packet to send, which gets it past the others,
+// and then what it has for receiving is dropped. (Linux's driver does the same)
+static void flush_descriptors(struct nic *n){
+	const u32 size = reg_read(n, TDLEN);
+	const u32 next = reg_read(n, TDT);
+	if(size != 0 && size <= sizeof(n->shared->tx) && next < size / sizeof(struct tx_descriptor)){
+		// (the old ones are in the other driver's memory, so all of these are ours. What's in them doesn't matter)
+		for(unsigned i = 0; i < TX_COUNT; i++){
+			volatile struct tx_descriptor *d = &n->shared->tx[i];
+			d->address = n->physical + offsetof(struct shared, tx_data);
+			d->length = 512;
+			d->command = TX_CRC;
+		}
+		barrier();
+		reg_write(n, TDBAL, n->physical + offsetof(struct shared, tx));
+		reg_write(n, TDBAH, 0);
+		reg_write(n, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
+		reg_write(n, TDT, (next + 1) % (size / sizeof(struct tx_descriptor)));
+		thread_sleep(1);
+		reg_write(n, TCTL, 0);
+	}
+	reg_write(n, RXDCTL, (reg_read(n, RXDCTL) & ~RXDCTL_THRESHOLDS) | RXDCTL_FLUSH);
+	reg_write(n, RCTL, RCTL_EN); // (it only changes that when this is on)
+	reg_read(n, STATUS);
+	thread_sleep(1);
+	reg_write(n, RCTL, 0);
+	thread_sleep(1);
+	memset(n->shared, 0, sizeof(struct shared));
+}
+
+static bool reset(struct nic *n){
 	reg_write(n, IMC, 0xFFFFFFFF);
 	reg_write(n, RCTL, 0);
 	reg_write(n, TCTL, 0);
 	thread_sleep(10); // (it could be in the middle of a packet)
+	if(n->kind == kind_i219_first || n->kind == kind_i219){
+		reg_write(n, FEXTNVM11, reg_read(n, FEXTNVM11) | FEXTNVM11_NO_MULR);
+		if(n->flush){
+			printf("E1000: getting rid of what nic %u was doing\n", (unsigned)n->id);
+			flush_descriptors(n);
+		}
+	}
+	if(n->kind == kind_i226){
+		reg_write(n, RXPBS, RXPBS_NORMAL);
+		reg_write(n, TXPBS, TXPBS_NORMAL);
+	}
 	if(is_in_chipset(n)){
 		take_shared(n);
 	}
@@ -174,6 +240,14 @@ static bool get_mac(struct nic *n){
 	return (high & RAH_VALID) != 0;
 }
 
+// Use the descriptors, whose DCTL is this. The I226 needs to have started to, before it's told how many there are
+static void enable_descriptors(const struct nic *n, u32 dctl){
+	reg_write(n, dctl, reg_read(n, dctl) | DCTL_ENABLE);
+	for(int i = 0; n->kind == kind_i226 && i < 10 && !(reg_read(n, dctl) & DCTL_ENABLE); i++){
+		thread_sleep(1);
+	}
+}
+
 static void start_receiving(struct nic *n){
 	for(unsigned i = 0; i < RX_COUNT; i++){
 		n->shared->rx[i].address = n->physical + offsetof(struct shared, rx_data) + i * BUFFER_SIZE;
@@ -188,7 +262,7 @@ static void start_receiving(struct nic *n){
 	reg_write(n, RDLEN, sizeof(n->shared->rx));
 	reg_write(n, RDH, 0);
 	if(is_newer(n)){
-		reg_write(n, RXDCTL, reg_read(n, RXDCTL) | DCTL_ENABLE);
+		enable_descriptors(n, RXDCTL);
 	}
 	reg_write(n, RDT, RX_COUNT - 1); // (it can use those before this one)
 	reg_write(n, RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
@@ -205,7 +279,11 @@ static void start_sending(struct nic *n){
 	reg_write(n, TDH, 0);
 	reg_write(n, TDT, 0);
 	if(is_newer(n)){
-		reg_write(n, TXDCTL, reg_read(n, TXDCTL) | DCTL_ENABLE);
+		enable_descriptors(n, TXDCTL);
+	}
+	if(n->kind == kind_i219_first){
+		reg_write(n, IOSFPC, reg_read(n, IOSFPC) | IOSFPC_NO_DAMAGE);
+		reg_write(n, TARC, (reg_read(n, TARC) & ~TARC_REQUESTS) | TARC_2_REQUESTS);
 	}
 	reg_write(n, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
 	if(!is_newer(n)){
@@ -224,6 +302,11 @@ bool e1000_init(struct nic *n){
 		printf("E1000: FAILURE getting its registers\n");
 		return false;
 	}
+	n->shared = dma_alloc(sizeof(struct shared), &n->physical);
+	if(n->shared == NULL){
+		printf("E1000: FAILURE getting memory for the card\n");
+		return false;
+	}
 	if(reg_read(n, STATUS) == 0xFFFFFFFF || !reset(n)){
 		printf("E1000: FAILURE resetting the card\n");
 		return false;
@@ -231,11 +314,6 @@ bool e1000_init(struct nic *n){
 	devmgr_dev_was_reset(n->id);
 	if(!get_mac(n)){
 		printf("E1000: FAILURE, it doesn't have a MAC\n");
-		return false;
-	}
-	n->shared = dma_alloc(sizeof(struct shared), &n->physical);
-	if(n->shared == NULL){
-		printf("E1000: FAILURE getting memory for the card\n");
 		return false;
 	}
 	reg_write(n, CTRL, (reg_read(n, CTRL) & ~(CTRL_LRST | CTRL_ILOS | CTRL_FRCSPD | CTRL_FRCDPX | CTRL_VME | CTRL_PHY_RST)) | CTRL_ASDE | CTRL_SLU);
