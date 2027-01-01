@@ -1,6 +1,6 @@
 //              ---- e1000.c ----
 // this source code (making up part of the e1000 driver)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include <stddef.h>
@@ -17,6 +17,10 @@ const struct model e1000_models[] = {
 	{ 0x100F, kind_pci }, // 82545EM
 	{ 0x100C, kind_pci }, // 82544GC
 	{ 0x10D3, kind_express }, // 82574L (qemu's e1000e)
+	// 82567LM, LF and V: with ICH9, and then ICH10
+	{ 0x10BF, kind_82567 }, { 0x10CB, kind_82567 }, { 0x10E5, kind_82567 }, { 0x10F5, kind_82567 },
+	{ 0x10CC, kind_82567 }, { 0x10CD, kind_82567 }, { 0x10CE, kind_82567 },
+	{ 0x10DE, kind_82567 }, { 0x10DF, kind_82567 }, { 0x1525, kind_82567 },
 	{ 0x1502, kind_chipset }, { 0x1503, kind_chipset }, // 82579LM and V
 	// I219-LM and V
 	{ 0x156F, kind_i219_first }, { 0x1570, kind_i219_first }, { 0x15B7, kind_i219_first }, { 0x15B8, kind_i219_first },
@@ -91,7 +95,7 @@ static bool is_newer(const struct nic *n){
 
 // These share the network socket with the chipset's own firmware
 static bool is_in_chipset(const struct nic *n){
-	return n->kind == kind_chipset || n->kind == kind_i219_first || n->kind == kind_i219;
+	return n->kind == kind_82567 || n->kind == kind_chipset || n->kind == kind_i219_first || n->kind == kind_i219;
 }
 
 static void received(struct nic *n){
@@ -194,11 +198,85 @@ static void flush_descriptors(struct nic *n){
 	memset(n->shared, 0, sizeof(struct shared));
 }
 
+// ---- The 82567's PHY ----
+// The others' do what we want when they've been reset. (This is a part of its own, and the BIOS could have turned it off)
+static bool phy_do(const struct nic *n, u32 what, u16 *value){
+	reg_write(n, MDIC, what);
+	for(int i = 0; i < 10; i++){
+		const u32 answer = reg_read(n, MDIC);
+		if(answer & MDIC_READY){
+			*value = answer;
+			return !(answer & MDIC_ERROR);
+		}
+		thread_sleep(1);
+	}
+	return false;
+}
+
+static u16 phy_read(const struct nic *n, u32 phy, u32 reg){
+	u16 value;
+	return phy_do(n, MDIC_READ | MDIC_PHY(phy) | MDIC_REG(reg), &value) ? value : 0xFFFF;
+}
+
+static void phy_write(const struct nic *n, u32 phy, u32 reg, u16 value){
+	u16 unused;
+	if(!phy_do(n, MDIC_WRITE | MDIC_PHY(phy) | MDIC_REG(reg) | value, &unused)){
+		printf("E1000: couldn't tell the PHY something\n");
+	}
+}
+
+static void start_phy(const struct nic *n){
+	u32 id = 0, phy;
+	take_shared(n);
+	for(phy = 0; phy < 8; phy++){
+		id = (u32)phy_read(n, phy, MII_ID1) << 16 | phy_read(n, phy, MII_ID2);
+		if(PHY_82567(id)){
+			break;
+		}
+	}
+	if(phy == 8){
+		printf("E1000: couldn't find nic %u's PHY\n", (unsigned)n->id); // (the link could still work)
+	}else{
+		const u16 control = phy_read(n, phy, MII_CONTROL);
+		printf("E1000: nic %u's PHY is %x at %u, control 0x%x, status 0x%x\n", (unsigned)n->id, (unsigned)id, (unsigned)phy,
+			control, phy_read(n, phy, MII_STATUS));
+		phy_write(n, phy, MII_ADVERTISE, phy_read(n, phy, MII_ADVERTISE) | ADVERTISE_ALL);
+		phy_write(n, phy, MII_GIGABIT, phy_read(n, phy, MII_GIGABIT) | GIGABIT_FD);
+		phy_write(n, phy, MII_CONTROL, (control & ~(CONTROL_OFF | CONTROL_ISOLATE)) | CONTROL_ASK | CONTROL_RESTART);
+	}
+	give_shared(n);
+}
+
+// Can it be reset too ? (Not if the firmware's using it)
+static bool can_reset_phy(const struct nic *n){
+	for(int i = 0; i < 30; i++){
+		if(reg_read(n, FWSM) & FWSM_PHY_RESET){
+			return true;
+		}
+		thread_sleep(10);
+	}
+	return false;
+}
+
+static void phy_was_reset(const struct nic *n){
+	for(int i = 0; i < 150 && !(reg_read(n, STATUS) & STATUS_LAN_READY); i++){
+		thread_sleep(10);
+	}
+	reg_write(n, STATUS, reg_read(n, STATUS) & ~(STATUS_LAN_READY | STATUS_PHY_RESET));
+}
+
 static bool reset(struct nic *n){
+	const bool phy_too = n->kind == kind_82567 && can_reset_phy(n);
 	reg_write(n, IMC, 0xFFFFFFFF);
 	reg_write(n, RCTL, 0);
 	reg_write(n, TCTL, 0);
-	thread_sleep(10); // (it could be in the middle of a packet)
+	if(is_in_chipset(n)){ // (if it's reset in the middle of using memory, the whole computer can stop)
+		reg_write(n, CTRL, reg_read(n, CTRL) | CTRL_NO_MASTER);
+		for(int i = 0; i < 10 && (reg_read(n, STATUS) & STATUS_MASTER); i++){
+			thread_sleep(10);
+		}
+	}
+	thread_sleep(20); // (it could be in the middle of a packet)
 	if(n->kind == kind_i219_first || n->kind == kind_i219){
 		reg_write(n, FEXTNVM11, reg_read(n, FEXTNVM11) | FEXTNVM11_NO_MULR);
 		if(n->flush){
@@ -212,15 +290,24 @@ static bool reset(struct nic *n){
 	}
 	if(is_in_chipset(n)){
 		take_shared(n);
+		thread_sleep(20); // (what it has just read has to be over)
 	}
-	reg_write(n, CTRL, reg_read(n, CTRL) | CTRL_RST);
+	printf("E1000: resetting nic %u%s\n", (unsigned)n->id, phy_too ? ", and its PHY" : "");
+	reg_write(n, CTRL, reg_read(n, CTRL) | CTRL_RST | (phy_too ? CTRL_PHY_RST : 0));
+	// Its registers can't be used straight away: reading one of a chipset's too soon stops the whole computer. They need
+	// 20 ms, and a sleep can be up to 10 ms shorter than it's asked to be
+	thread_sleep(50);
 	int tries = 100;
 	do{
-		thread_sleep(10); // (its registers can't be used straight away)
+		thread_sleep(10);
 		if(--tries == 0){
 			return false;
 		}
 	}while(reg_read(n, CTRL) & CTRL_RST);
+	printf("E1000: nic %u has been reset\n", (unsigned)n->id);
+	if(phy_too){
+		phy_was_reset(n);
+	}
 	if(is_in_chipset(n)){
 		give_shared(n); // (the reset might have done this)
 	}
@@ -281,11 +368,18 @@ static void start_sending(struct nic *n){
 	if(is_newer(n)){
 		enable_descriptors(n, TXDCTL);
 	}
+	if(n->kind == kind_82567){
+		reg_write(n, CTRL_EXT, reg_read(n, CTRL_EXT) | CTRL_EXT_82567);
+		reg_write(n, TXDCTL, (reg_read(n, TXDCTL) & ~(DCTL_WHEN | DCTL_PREFETCH)) | DCTL_82567 | DCTL_82567_PREFETCH);
+		reg_write(n, GCR, reg_read(n, GCR) & ~GCR_NO_SNOOP);
+		reg_write(n, TIPG, TIPG_82567);
+		reg_write(n, TARC, reg_read(n, TARC) | TARC_82567);
+	}
 	if(n->kind == kind_i219_first){
 		reg_write(n, IOSFPC, reg_read(n, IOSFPC) | IOSFPC_NO_DAMAGE);
 		reg_write(n, TARC, (reg_read(n, TARC) & ~TARC_REQUESTS) | TARC_2_REQUESTS);
 	}
-	reg_write(n, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
+	reg_write(n, TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD | (n->kind == kind_82567 ? TCTL_MULR : 0));
 	if(!is_newer(n)){
 		reg_write(n, TIPG, TIPG_COPPER); // (the others start with what's right for them)
 	}
@@ -317,6 +411,9 @@ bool e1000_init(struct nic *n){
 		return false;
 	}
 	reg_write(n, CTRL, (reg_read(n, CTRL) & ~(CTRL_LRST | CTRL_ILOS | CTRL_FRCSPD | CTRL_FRCDPX | CTRL_VME | CTRL_PHY_RST)) | CTRL_ASDE | CTRL_SLU);
+	if(n->kind == kind_82567){
+		start_phy(n);
+	}
 	start_receiving(n);
 	start_sending(n);
 	reg_write(n, IMS, INT_TXDW | INT_LSC | INT_RXDMT0 | INT_RXO | INT_RXT0);

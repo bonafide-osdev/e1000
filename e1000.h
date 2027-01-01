@@ -1,6 +1,6 @@
 //              ---- e1000.h ----
 // this source code (making up part of the e1000 driver)
-// is copyright 2026 Scott Parlane
+// is copyright 2026-2027 Scott Parlane
 // SPDX-License-Identifier: GPL-3.0-only
 
 #ifndef e1000_h
@@ -16,6 +16,7 @@
 enum kind {
 	kind_pci, // the 8254x
 	kind_express, // the 82574L
+	kind_82567, // it's part of the chipsets before those: ICH9 and ICH10
 	kind_chipset, // the 82579, which is part of Intel's 6 and 7 series chipsets
 	kind_i219_first, // the I219 in the 100 and 200 series, which has a few more faults
 	kind_i219, // and in those since
@@ -32,6 +33,8 @@ extern const size_t e1000_model_count;
 // Its registers. (These are all in Intel's manual for the 8254x, but for those that say something else)
 #define CTRL    0x0000
 #define STATUS  0x0008
+#define CTRL_EXT 0x0018
+#define MDIC    0x0020 // (the way to the PHY's registers: it's what is connected to the wire)
 #define EXTCNF  0x0F00 // (only the chipsets' have this)
 #define IOSFPC  0x0F28 // (this and TARC are only for the first I219s. They're in FreeBSD's driver)
 #define ICR     0x00C0 // (reading this clears it)
@@ -58,9 +61,12 @@ extern const size_t e1000_model_count;
 #define MTA     0x5200 // (which multicasts to receive: 128 of them)
 #define RAL     0x5400 // (the MAC address)
 #define RAH     0x5404
+#define GCR     0x5B00 // (how it uses PCI Express)
+#define FWSM    0x5B54 // (what the chipset's firmware says)
 #define FEXTNVM11 0x5BBC // (only the I219s have it. It's in FreeBSD's driver)
 #define REGISTERS 0x6000 // (how much of its memory we use)
 
+#define CTRL_NO_MASTER  0x00000004 // (stop using the system's memory)
 #define CTRL_LRST       0x00000008
 #define CTRL_ASDE       0x00000020 // (find out the link's speed)
 #define CTRL_SLU        0x00000040 // (turn the link on)
@@ -75,6 +81,42 @@ extern const size_t e1000_model_count;
 #define STATUS_LU       0x00000002 // (there's a link)
 #define STATUS_SPEED(s) ((s) >> 6 & 3) // 10, 100, and both of the others are 1000
 #define STATUS_2500     0x00400000 // (the I226, when that says 1000: it's 2500)
+
+#define STATUS_MASTER   0x00080000 // (it still is)
+#define STATUS_LAN_READY 0x00000200 // (the 82567: its PHY has been set up again, after a reset)
+#define STATUS_PHY_RESET 0x00000400 // (and it was reset, until we write a 0)
+#define FWSM_PHY_RESET  0x00000040 // (we can reset the PHY)
+
+// Its PHY's. These are the same for all of them (IEEE 802.3)
+#define MDIC_REG(r)     ((u32)(r) << 16)
+#define MDIC_PHY(p)     ((u32)(p) << 21)
+#define MDIC_WRITE      0x04000000
+#define MDIC_READ       0x08000000
+#define MDIC_READY      0x10000000
+#define MDIC_ERROR      0x40000000
+#define MII_CONTROL     0
+#define MII_STATUS      1
+#define MII_ID1         2
+#define MII_ID2         3
+#define MII_ADVERTISE   4 // (what we can do)
+#define MII_GIGABIT     9
+#define CONTROL_RESTART 0x0200 // (find out what the other end can do again)
+#define CONTROL_ISOLATE 0x0400
+#define CONTROL_OFF     0x0800
+#define CONTROL_ASK     0x1000 // (find that out at all)
+#define ADVERTISE_ALL   0x01E0 // (10 and 100, both ways at once or not)
+#define GIGABIT_FD      0x0200
+#define PHY_82567(id)   (((id) & 0xFFFFFFF0) == 0x01410CB0)
+
+// (bits that Intel says to set, for the 82567. They're in FreeBSD's driver)
+#define CTRL_EXT_82567  0x00400000
+#define DCTL_82567      0x01410000 // (say when each one's been sent, not once there are several)
+#define DCTL_WHEN       0x003F0000 // (how many it'd wait for)
+#define DCTL_PREFETCH   0x0000003F
+#define DCTL_82567_PREFETCH 31
+#define TARC_82567      0x0D800000
+#define TIPG_82567      (8 | (8 << 10) | (6 << 20))
+#define GCR_NO_SNOOP    0x0000003F // (what it reads from memory could still only be in the processor's cache, unless these are off)
 
 #define EXTCNF_SWFLAG   0x00000020 // (we have what's shared with the firmware)
 
@@ -102,6 +144,7 @@ extern const size_t e1000_model_count;
 #define RCTL_SECRC      0x04000000 // (leave out the CRC. The buffers are 2 KB, which is 0)
 
 #define TCTL_EN         0x00000002
+#define TCTL_MULR       0x10000000 // (it can ask for more than one thing from memory at once)
 #define TCTL_PSP        0x00000008 // (make short ones long enough)
 #define TCTL_CT         (0x10 << 4)
 #define TCTL_COLD       (0x40 << 12)
